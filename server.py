@@ -12,7 +12,7 @@ STATE_DIR = os.environ.get("STATE_DIR", "./state")
 PASS_HASH = os.environ.get("PASSWORD_HASH", "")  # salt_hex:hash_hex
 ACCESS_TTL, REFRESH_TTL, MAX_OUT = 3600, 30 * 86400, 60000
 LOCK = threading.RLock()
-CODES, FAILS = {}, []
+CODES, HITS = {}, {}
 
 def sha(s):
     return hashlib.sha256(s.encode()).hexdigest()
@@ -24,6 +24,26 @@ def hash_password(pw, salt=None):
 def check_password(pw):
     salt = bytes.fromhex(PASS_HASH.split(":")[0])
     return hmac.compare_digest(hash_password(pw, salt), PASS_HASH)
+
+def limited(key, limit, add=True):
+    """Sliding 10 minute window per key (client IP), so strangers cannot lock out the owner."""
+    with LOCK:
+        now = time.time()
+        if len(HITS) > 5000:
+            HITS.clear()
+        hits = [t for t in HITS.get(key, []) if t > now - 600]
+        full = len(hits) >= limit
+        if add and not full:
+            hits.append(now)
+        HITS[key] = hits
+        return full
+
+def safe_redirect(u):
+    if not isinstance(u, str) or len(u) > 500 or any(not 32 < ord(c) < 127 for c in u) or "#" in u:
+        return False
+    p = urlparse(u)
+    return bool(p.hostname) and (p.scheme == "https"
+                                 or (p.scheme == "http" and p.hostname in ("localhost", "127.0.0.1")))
 
 def load():
     try:
@@ -141,9 +161,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def body(self):
+    def ip(self):
+        # we listen on localhost only; Caddy sets this header to the real client address
+        return self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[-1].strip()
+
+    def authorized(self):
+        auth = self.headers.get("Authorization", "")
+        t = load()["tokens"].get(sha(auth[7:])) if auth.startswith("Bearer ") else None
+        return bool(t) and t["type"] == "access" and t["exp"] >= time.time()
+
+    def body(self, limit):
         n = int(self.headers.get("Content-Length") or 0)
-        if n < 0 or n > 2000000:
+        if n < 0 or n > limit:
             raise ValueError("bad body size")
         return self.rfile.read(n).decode()
 
@@ -180,7 +209,10 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         try:
-            raw = self.body()
+            if path == "/mcp" and not self.authorized():
+                return self.send(401, {"error": "invalid_token"}, headers={
+                    "WWW-Authenticate": 'Bearer resource_metadata="%s/.well-known/oauth-protected-resource"' % PUBLIC_URL})
+            raw = self.body(2000000 if path == "/mcp" else 8192)
             if path == "/mcp":
                 self.mcp(raw)
             elif path == "/register":
@@ -195,11 +227,6 @@ class Handler(BaseHTTPRequestHandler):
             self.send(400, {"error": "invalid_request"})
 
     def mcp(self, raw):
-        auth = self.headers.get("Authorization", "")
-        t = load()["tokens"].get(sha(auth[7:])) if auth.startswith("Bearer ") else None
-        if not t or t["type"] != "access" or t["exp"] < time.time():
-            return self.send(401, {"error": "invalid_token"}, headers={
-                "WWW-Authenticate": 'Bearer resource_metadata="%s/.well-known/oauth-protected-resource"' % PUBLIC_URL})
         msg = json.loads(raw)
         if "id" not in msg or "method" not in msg:
             return self.send(202)
@@ -207,9 +234,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def register(self, data):
         uris = data.get("redirect_uris")
-        ok = isinstance(uris, list) and uris and all(
-            urlparse(u).scheme == "https" or urlparse(u).hostname in ("localhost", "127.0.0.1") for u in uris)
-        if not ok:
+        if limited("reg " + self.ip(), 10):
+            return self.send(429, {"error": "too many registrations, wait 10 minutes"})
+        if not (isinstance(uris, list) and 0 < len(uris) <= 5 and all(safe_redirect(u) for u in uris)):
             return self.send(400, {"error": "invalid_redirect_uri"})
         with LOCK:
             state = load()
@@ -227,11 +254,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.valid_client(q):
             return self.send(400, {"error": "invalid_request"})
         with LOCK:
-            FAILS[:] = [t for t in FAILS if t > time.time() - 600]
-            if len(FAILS) >= 10:
+            if limited("login " + self.ip(), 10, add=False):
                 return self.send(429, {"error": "too many attempts, wait 10 minutes"})
             if not check_password(q.get("password", "")):
-                FAILS.append(time.time())
+                limited("login " + self.ip(), 10)
                 return self.consent(q, 401)
             code = secrets.token_urlsafe(32)
             CODES[code] = dict(q, exp=time.time() + 120)

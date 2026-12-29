@@ -29,13 +29,19 @@ if [ -z "$DOMAIN" ]; then
   DOMAIN="${IP//./-}.sslip.io"
 fi
 
+CADDY_VERSION=2.11.9
 case "$(uname -m)" in
-  x86_64) ARCH=amd64 ;;
-  aarch64) ARCH=arm64 ;;
+  x86_64) ARCH=amd64 SUM=0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75 ;;
+  aarch64) ARCH=arm64 SUM=9e5e76d7888542924de2c25353ae87c5f77e2a22c5b1198633cae13688922282e05383d142599205c88d8d80eee5e967d291214d7abce4835329a191b20dd6e0 ;;
   *) echo "Unsupported CPU"; exit 1 ;;
 esac
-curl -fsSL "https://caddyserver.com/api/download?os=linux&arch=$ARCH" -o /usr/local/bin/ops-mcp-caddy
-chmod 755 /usr/local/bin/ops-mcp-caddy
+TMP=$(mktemp -d)
+curl -fsSL "https://github.com/caddyserver/caddy/releases/download/v$CADDY_VERSION/caddy_${CADDY_VERSION}_linux_$ARCH.tar.gz" -o "$TMP/caddy.tgz"
+echo "$SUM  $TMP/caddy.tgz" | sha512sum -c - >/dev/null || { echo "Caddy checksum mismatch. Aborting."; exit 1; }
+tar -xzf "$TMP/caddy.tgz" -C "$TMP" caddy
+install -m 755 "$TMP/caddy" /usr/local/bin/ops-mcp-caddy
+rm -rf "$TMP"
+id opsmcp-web >/dev/null 2>&1 || useradd -r -M -s /bin/false opsmcp-web
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
 install -D -m 644 "$SRC/server.py" /opt/ops-mcp/server.py
@@ -44,6 +50,7 @@ install -D -m 644 "$SRC/server.py" /opt/ops-mcp/server.py
 PASSWORD=$(openssl rand -base64 18)
 HASH=$(printf '%s\n' "$PASSWORD" | python3 /opt/ops-mcp/server.py hash)
 mkdir -p /etc/ops-mcp /var/lib/ops-mcp /var/lib/ops-mcp-caddy
+chown -R opsmcp-web /var/lib/ops-mcp-caddy
 rm -f /var/lib/ops-mcp/state.json   # reinstall logs everyone out
 chown -R "$RUN_USER" /var/lib/ops-mcp
 chmod 700 /var/lib/ops-mcp
@@ -67,6 +74,9 @@ cat > /etc/systemd/system/ops-mcp-caddy.service <<UNIT
 Description=HTTPS for ops-mcp
 After=network-online.target
 [Service]
+User=opsmcp-web
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
 Environment=XDG_DATA_HOME=/var/lib/ops-mcp-caddy XDG_CONFIG_HOME=/var/lib/ops-mcp-caddy
 ExecStart=/usr/local/bin/ops-mcp-caddy run --config /etc/ops-mcp/Caddyfile --adapter caddyfile
 Restart=always
