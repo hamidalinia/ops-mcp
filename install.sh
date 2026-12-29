@@ -83,4 +83,29 @@ systemctl daemon-reload
 systemctl enable ops-mcp ops-mcp-caddy
 systemctl restart ops-mcp ops-mcp-caddy
 
-printf '\nMCP URL : https://%s/mcp\nPassword: %s\n(Save it now; it is not stored in plain text.)\n' "$DOMAIN" "$PASSWORD"
+STATUS="NOT READY - check: journalctl -u ops-mcp-caddy (are ports 80/443 open at your provider?)"
+for _ in $(seq 1 30); do
+  if curl -fsS -m 5 -o /dev/null "https://$DOMAIN/.well-known/oauth-authorization-server" 2>/dev/null; then
+    STATUS="OK"; break
+  fi
+  sleep 3
+done
+
+cat <<INFO
+
+==================== ops-mcp ====================
+HTTPS    : $STATUS
+MCP URL  : https://$DOMAIN/mcp
+Password : $PASSWORD
+(No username needed. Save the password now.)
+
+Connect to Claude:
+  1. Open claude.ai > Customize > Connectors
+  2. Add a custom connector (name: my-server)
+  3. Paste the MCP URL, then click Add / Continue
+  4. Click Connect, enter the password, click Allow
+  5. In a new chat ask: "run uptime on my server"
+
+Lost the password? Run install.sh again with the same options.
+=================================================
+INFO
