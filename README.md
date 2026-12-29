@@ -10,6 +10,8 @@ cd ops-mcp
 sudo bash install.sh          # runs as a limited user
 sudo bash install.sh --root   # full server control
 ```
+Local only (MCP client on the same server, no domain needed): `sudo bash install.sh --root --local`
+
 Optional: `--domain mcp.example.com` (default is a free sslip.io name).
 
 Add the printed URL to your MCP client as a custom connector and sign in with the password.

@@ -168,6 +168,9 @@ class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         auth = self.headers.get("Authorization", "")
         t = load()["tokens"].get(sha(auth[7:])) if auth.startswith("Bearer ") else None
+        static = os.environ.get("API_TOKEN", "")  # set only by install.sh --local
+        if static and hmac.compare_digest(sha(auth), sha("Bearer " + static)):
+            return True
         return bool(t) and t["type"] == "access" and t["exp"] >= time.time()
 
     def body(self, limit):

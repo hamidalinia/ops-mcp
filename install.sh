@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
-# Usage: sudo bash install.sh [--root] [--domain mcp.example.com]
+# Usage: sudo bash install.sh [--root] [--local | --domain mcp.example.com]
 set -euo pipefail
 [ "$(id -u)" = 0 ] || { echo "Run with sudo"; exit 1; }
-RUN_USER=opsmcp DOMAIN=""
+RUN_USER=opsmcp DOMAIN="" LOCAL=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --root) RUN_USER=root ;;
+    --local) LOCAL=1 ;;
     --domain) DOMAIN="$2"; shift ;;
     *) echo "Unknown option: $1"; exit 1 ;;
   esac
@@ -17,6 +18,39 @@ if command -v apt-get >/dev/null; then
 else
   PM=$(command -v dnf || command -v yum)
   "$PM" install -y python3 curl tar openssl iproute
+fi
+
+# Local mode: only 127.0.0.1, fixed token, no domain, HTTPS or open ports
+if [ "$LOCAL" = 1 ]; then
+  SRC="$(cd "$(dirname "$0")" && pwd)"
+  install -D -m 644 "$SRC/server.py" /opt/ops-mcp/server.py
+  [ "$RUN_USER" = root ] || id "$RUN_USER" >/dev/null 2>&1 || useradd -r -m -s /bin/bash "$RUN_USER"
+  TOKEN=$(openssl rand -hex 32)
+  HASH=$(openssl rand -hex 24 | python3 /opt/ops-mcp/server.py hash)
+  mkdir -p /etc/ops-mcp /var/lib/ops-mcp
+  chown -R "$RUN_USER" /var/lib/ops-mcp
+  chmod 700 /var/lib/ops-mcp
+  ( umask 077; printf 'PASSWORD_HASH=%s\nAPI_TOKEN=%s\nSTATE_DIR=/var/lib/ops-mcp\n' "$HASH" "$TOKEN" > /etc/ops-mcp/env )
+  cat > /etc/systemd/system/ops-mcp.service <<UNIT
+[Unit]
+Description=ops-mcp server
+After=network.target
+[Service]
+User=$RUN_USER
+EnvironmentFile=/etc/ops-mcp/env
+ExecStart=$(command -v python3) /opt/ops-mcp/server.py
+Restart=always
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl disable --now ops-mcp-caddy 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl enable ops-mcp
+  systemctl restart ops-mcp
+  sleep 2
+  systemctl is-active --quiet ops-mcp || { echo "Service failed: journalctl -u ops-mcp"; exit 1; }
+  printf '\nMCP URL : http://127.0.0.1:8765/mcp\nHeader  : Authorization: Bearer %s\n(For an MCP client running on this same server.)\n' "$TOKEN"
+  exit 0
 fi
 
 systemctl stop ops-mcp-caddy 2>/dev/null || true
