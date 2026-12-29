@@ -59,7 +59,16 @@ if ss -ltn | grep -qE ':(80|443)\s'; then
 fi
 
 if [ -z "$DOMAIN" ]; then
-  IP=$(curl -4 -fsS https://api.ipify.org)
+  # read the public IP from the network card; ask a web service only behind NAT
+  is_public() { python3 -c 'import ipaddress,sys; sys.exit(not ipaddress.ip_address(sys.argv[1]).is_global)' "$1" 2>/dev/null; }
+  IP=$(ip -4 route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  if ! is_public "$IP"; then
+    for url in https://api.ipify.org https://icanhazip.com https://ifconfig.me/ip; do
+      IP=$(curl -4 -fsS -m 8 "$url" 2>/dev/null | tr -d '[:space:]') || true
+      is_public "$IP" && break
+    done
+  fi
+  is_public "$IP" || { echo "Could not find the public IP. Run again with --domain your.domain.com"; exit 1; }
   DOMAIN="${IP//./-}.sslip.io"
 fi
 
